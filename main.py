@@ -570,33 +570,9 @@ def main(page: ft.Page):
         atualizar_resumo()
         renderizar_pos_cadastro()
 
-        link_atual = estado["link_cliente"]
-        cartao_link_cliente = ft.Container(
-            padding=12,
-            border_radius=10,
-            bgcolor="#1A2634",
-            content=ft.Column(
-                spacing=6,
-                controls=[
-                    ft.Text(
-                        "Acesso online multiplataforma",
-                        size=12,
-                        weight=ft.FontWeight.BOLD,
-                        color="#90CAF9",
-                    ),
-                    ft.Text(f"Link: {link_atual}", size=12, selectable=True),
-                    ft.Button(
-                        content=ft.Text("Sair / Limpar"),
-                        on_click=sair_ou_terminar,
-                    ),
-                ],
-            ),
-        )
-
         corpo_app.controls = [
             ft.Text(NOME_BARBEARIA, size=22, weight=ft.FontWeight.BOLD),
             ft.Text("Agendamento online de clientes", size=13, color="#B0BEC5"),
-            cartao_link_cliente,
             txt_nome,
             txt_telefone,
             ft.Row(
