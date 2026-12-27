@@ -1,4 +1,6 @@
 #Barbearia.db
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -17,7 +19,8 @@ except ImportError:
     dict_row = None
 
 NOME_BARBEARIA = "BARBEARIA DOM EMERSON"
-PIN_GESTOR = "1234"  # Altere para o PIN real do gestor
+GESTOR_ID_PADRAO = "dom_emerson"
+PIN_GESTOR_PADRAO = "1234"  # Usado apenas no primeiro acesso até ser alterado
 LINK_CLIENTES_PADRAO = "http://127.0.0.1:8550"
 CODIGO_PAIS_PADRAO = "258"  # Moçambique
 
@@ -57,6 +60,28 @@ class Database:
             self.conn.commit()
             return rows
 
+    def _hash_pin(self, pin: str, salt: str | None = None) -> str:
+        salt = salt or os.urandom(16).hex()
+        digest = hashlib.pbkdf2_hmac(
+            "sha256",
+            pin.encode("utf-8"),
+            salt.encode("utf-8"),
+            120_000,
+        ).hex()
+        return f"{salt}${digest}"
+
+    def _verificar_pin_hash(self, pin: str, armazenado: str) -> bool:
+        if "$" not in armazenado:
+            return False
+        salt, digest_esperado = armazenado.split("$", 1)
+        digest_atual = hashlib.pbkdf2_hmac(
+            "sha256",
+            pin.encode("utf-8"),
+            salt.encode("utf-8"),
+            120_000,
+        ).hex()
+        return hmac.compare_digest(digest_atual, digest_esperado)
+
     def criar_tabela(self):
         sql_sqlite = """
             CREATE TABLE IF NOT EXISTS marcacoes (
@@ -85,6 +110,98 @@ class Database:
             )
         """
         self._executar(sql_sqlite, sql_pg)
+        self.criar_tabela_gestor()
+
+    def criar_tabela_gestor(self):
+        sql_sqlite = """
+            CREATE TABLE IF NOT EXISTS config_gestor (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                gestor_id TEXT NOT NULL,
+                pin_hash TEXT NOT NULL,
+                precisa_alterar_pin INTEGER NOT NULL DEFAULT 1
+            )
+        """
+        sql_pg = """
+            CREATE TABLE IF NOT EXISTS config_gestor (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                gestor_id TEXT NOT NULL,
+                pin_hash TEXT NOT NULL,
+                precisa_alterar_pin BOOLEAN NOT NULL DEFAULT TRUE
+            )
+        """
+        self._executar(sql_sqlite, sql_pg)
+
+        if self.is_postgres:
+            self._executar(
+                "",
+                "ALTER TABLE config_gestor ADD COLUMN IF NOT EXISTS gestor_id TEXT NOT NULL DEFAULT 'dom_emerson'",
+            )
+        else:
+            cols = [r["name"] for r in self._executar("PRAGMA table_info(config_gestor)", "")]
+            if "gestor_id" not in cols:
+                self._executar(
+                    "ALTER TABLE config_gestor ADD COLUMN gestor_id TEXT NOT NULL DEFAULT 'dom_emerson'",
+                    "",
+                )
+
+        gestor_id_inicial = (
+            os.environ.get("GESTOR_ID_INICIAL", GESTOR_ID_PADRAO).strip() or GESTOR_ID_PADRAO
+        )
+        pin_inicial = os.environ.get("PIN_GESTOR_INICIAL", PIN_GESTOR_PADRAO).strip() or "1234"
+        pin_hash = self._hash_pin(pin_inicial)
+
+        self._executar(
+            "INSERT OR IGNORE INTO config_gestor (id, gestor_id, pin_hash, precisa_alterar_pin) VALUES (1, ?, ?, 1)",
+            "INSERT INTO config_gestor (id, gestor_id, pin_hash, precisa_alterar_pin) VALUES (1, %s, %s, TRUE) ON CONFLICT (id) DO NOTHING",
+            (gestor_id_inicial, pin_hash),
+        )
+
+        if os.environ.get("GESTOR_RESET_PIN", "").strip() == "1":
+            self._executar(
+                "UPDATE config_gestor SET gestor_id = ?, pin_hash = ?, precisa_alterar_pin = 1 WHERE id = 1",
+                "UPDATE config_gestor SET gestor_id = %s, pin_hash = %s, precisa_alterar_pin = TRUE WHERE id = 1",
+                (gestor_id_inicial, pin_hash),
+            )
+
+    def obter_config_gestor(self) -> dict:
+        rows = self._executar(
+            "SELECT gestor_id, pin_hash, precisa_alterar_pin FROM config_gestor WHERE id = 1",
+            "SELECT gestor_id, pin_hash, precisa_alterar_pin FROM config_gestor WHERE id = 1",
+        )
+        if not rows:
+            self.criar_tabela_gestor()
+            rows = self._executar(
+                "SELECT gestor_id, pin_hash, precisa_alterar_pin FROM config_gestor WHERE id = 1",
+                "SELECT gestor_id, pin_hash, precisa_alterar_pin FROM config_gestor WHERE id = 1",
+            )
+        row = dict(rows[0])
+        return {
+            "gestor_id": (row.get("gestor_id") or GESTOR_ID_PADRAO).strip(),
+            "pin_hash": row["pin_hash"],
+            "precisa_alterar_pin": bool(row["precisa_alterar_pin"]),
+        }
+
+    def autenticar_gestor(self, gestor_id: str, senha: str) -> tuple[bool, bool, str]:
+        """Retorna (autenticado, precisa_alterar_pin, mensagem_erro)."""
+        cfg = self.obter_config_gestor()
+        id_informado = (gestor_id or "").strip()
+        if not hmac.compare_digest(id_informado, cfg["gestor_id"]):
+            return False, cfg["precisa_alterar_pin"], "ID do gestor inválido."
+        if not self._verificar_pin_hash(senha, cfg["pin_hash"]):
+            return False, cfg["precisa_alterar_pin"], "Senha incorreta. Tente novamente."
+        return True, cfg["precisa_alterar_pin"], ""
+
+    def alterar_pin_gestor(self, nova_senha: str) -> tuple[bool, str]:
+        senha_limpa = (nova_senha or "").strip()
+        if len(senha_limpa) < 4:
+            return False, "A nova senha deve ter pelo menos 4 caracteres."
+        novo_hash = self._hash_pin(senha_limpa)
+        self._executar(
+            "UPDATE config_gestor SET pin_hash = ?, precisa_alterar_pin = 0 WHERE id = 1",
+            "UPDATE config_gestor SET pin_hash = %s, precisa_alterar_pin = FALSE WHERE id = 1",
+            (novo_hash,),
+        )
+        return True, "Senha atualizada com sucesso!"
 
     def horarios_ocupados(self, data_str: str) -> list[str]:
         rows = self._executar(
@@ -173,22 +290,37 @@ class Database:
         }
 
 
-SERVICOS = [
-    {"nome": "Corte Escovinha e barba", "preco_adulto": 60},
-    {"nome": "Corte Pank mais barba", "preco_adulto": 80},
-    {"nome": "Corte Careca com barba", "preco_adulto": 70},
-    {"nome": "Corte Careca mais barba com navalha", "preco_adulto": 100},
-    {"nome": "Corte Juba e barba com navalha", "preco_adulto": 70},
-    {"nome": "Corte Barba com navalha", "preco_adulto": 50},
-    {"nome": "Corte e pintar cabelo", "preco_adulto": 170},
-    {"nome": "Pintar cabelo comprido", "preco_adulto": 250},
-    {"nome": "Pintar a loiro", "preco_adulto": 300},
-    {"nome": "Corte Pank", "preco_adulto": 70, "preco_adolescente": 70, "preco_crianca": 50},
-    {"nome": "Corte escovinha com juba", "preco_adolescente": 50, "preco_crianca": 40},
-    {"nome": "Cortar e pintar cabelo curto", "preco_adolescente": 150, "preco_crianca": 100},
-    {"nome": "Cortar e pintar cabelo grande", "preco_adolescente": 180, "preco_crianca": 130},
-    {"nome": "Pintar a loiro", "preco_adolescente": 200, "preco_crianca": 150},
-]
+SERVICOS_POR_CATEGORIA: dict[str, list[dict]] = {
+    "Adulto": [
+        {"nome": "Escovinha e barba", "preco": 60},
+        {"nome": "Pank e barba", "preco": 80},
+        {"nome": "Careca com barba", "preco": 70},
+        {"nome": "Careca e barba com Navalha", "preco": 100},
+        {"nome": "Juba e barba", "preco": 50},
+        {"nome": "Juba e barba com Navalha", "preco": 70},
+        {"nome": "Barba", "preco": 30},
+        {"nome": "Barba com Navalha", "preco": 50},
+        {"nome": "Cortar e pintar cabelo", "preco": 170},
+        {"nome": "Pintar cabelo grande", "preco": 250},
+        {"nome": "Pintar a loiro", "preco": 300},
+    ],
+    "Adolescente": [
+        {"nome": "Escovinha com Juba", "preco": 50},
+        {"nome": "Pank", "preco": 70},
+        {"nome": "Corte americano", "preco": 70},
+        {"nome": "Cortar e pintar cabelo curto", "preco": 150},
+        {"nome": "Cortar e pintar cabelo grande", "preco": 180},
+        {"nome": "Pintar a loiro", "preco": 200},
+    ],
+    "Crianca": [
+        {"nome": "Careca", "preco": 30},
+        {"nome": "Escovinha e juba", "preco": 40},
+        {"nome": "Pank", "preco": 50},
+        {"nome": "Cortar e pintar cabelo curto", "preco": 100},
+        {"nome": "Cortar e pintar cabelo grande", "preco": 130},
+        {"nome": "Pintar a loiro", "preco": 150},
+    ],
+}
 
 
 def gerar_grade_horarios() -> list[str]:
@@ -197,7 +329,7 @@ def gerar_grade_horarios() -> list[str]:
     fim = datetime.strptime("22:00", "%H:%M")
     while actual <= fim:
         horarios.append(actual.strftime("%H:%M"))
-        actual += timedelta(minutes=45)
+        actual += timedelta(minutes=30)
     return horarios
 
 
@@ -293,7 +425,7 @@ def main(page: ft.Page):
     page.title = NOME_BARBEARIA
     page.theme_mode = ft.ThemeMode.DARK
     page.bgcolor = "#121212"
-    page.padding = 14
+    page.padding = 12
     page.scroll = ft.ScrollMode.AUTO
 
     db = Database()
@@ -302,6 +434,7 @@ def main(page: ft.Page):
     estado = {
         "aba": 0,  # 0 = Cliente, 1 = Área do Gestor
         "gestor_autenticado": False,
+        "precisa_alterar_pin": False,
         "categoria": "Adulto",
         "servico": None,
         "preco": 0,
@@ -331,14 +464,33 @@ def main(page: ft.Page):
     txt_status_envio_cliente = ft.Text("", size=12, color="#90CAF9")
     painel_pos_cadastro = ft.Column(spacing=8)
 
-    # --- Componentes PIN / Gestor ---
+    # --- Componentes ID + Senha / Gestor ---
+    txt_gestor_id = ft.TextField(
+        label="ID do Gestor",
+        hint_text="dom_emerson",
+        text_size=14,
+    )
     txt_pin = ft.TextField(
-        label="PIN do Gestor",
+        label="Senha do Gestor",
         password=True,
         can_reveal_password=True,
         text_size=14,
     )
     txt_pin_erro = ft.Text("", size=12, color="#EF5350")
+    txt_novo_pin = ft.TextField(
+        label="Nova senha (mín. 4 caracteres)",
+        password=True,
+        can_reveal_password=True,
+        text_size=14,
+    )
+    txt_confirmar_pin = ft.TextField(
+        label="Confirmar nova senha",
+        password=True,
+        can_reveal_password=True,
+        text_size=14,
+    )
+    txt_alterar_pin_msg = ft.Text("", size=12, color="#90CAF9")
+
     txt_link_cliente = ft.TextField(
         label="Link HTTPS público para clientes",
         value=estado["link_cliente"],
@@ -351,13 +503,6 @@ def main(page: ft.Page):
     grafico_evolucao = ft.Column(spacing=6)
     lista_marcacoes_ui = ft.Column(spacing=8)
     corpo_app = ft.Column(spacing=12)
-
-    def obter_preco(servico: dict, categoria: str) -> int:
-        if categoria == "Adulto":
-            return int(servico.get("preco_adulto", 0))
-        if categoria == "Adolescente":
-            return int(servico.get("preco_adolescente", servico.get("preco_adulto", 0)))
-        return int(servico.get("preco_crianca", 0))
 
     def atualizar_resumo():
         servico_txt = estado["servico"] or "—"
@@ -514,26 +659,47 @@ def main(page: ft.Page):
 
     def renderizar_servicos():
         coluna_servicos.controls.clear()
-        for servico in SERVICOS:
-            preco = obter_preco(servico, estado["categoria"])
-            selecionado = estado["servico"] == servico["nome"]
-            label = (
-                f"{servico['nome']} — {preco} MT"
-                if preco > 0
-                else f"{servico['nome']} — Sob consulta"
-            )
+        servicos_ativos = SERVICOS_POR_CATEGORIA.get(estado["categoria"], [])
+        for servico in servicos_ativos:
+            nome_servico = servico["nome"]
+            preco = int(servico["preco"])
+            selecionado = estado["servico"] == nome_servico
+
+            # Mantém o botão "Escolher" sempre acessível em ecrãs estreitos de telemóvel
             coluna_servicos.controls.append(
                 ft.Container(
-                    padding=10,
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=8),
                     border_radius=8,
                     bgcolor="#263238" if selecionado else "#1C1C1C",
                     content=ft.Row(
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
-                            ft.Text(label, size=13),
+                            ft.Column(
+                                expand=True,
+                                spacing=2,
+                                controls=[
+                                    ft.Text(
+                                        nome_servico,
+                                        size=13,
+                                        weight=ft.FontWeight.W_500,
+                                        max_lines=2,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
+                                    ft.Text(
+                                        f"{preco} MT",
+                                        size=12,
+                                        color="#90CAF9",
+                                        weight=ft.FontWeight.BOLD,
+                                    ),
+                                ],
+                            ),
                             ft.Button(
-                                content=ft.Text("Selecionado" if selecionado else "Escolher"),
-                                on_click=lambda e, n=servico["nome"], p=preco: selecionar_servico(n, p),
+                                content=ft.Text("OK" if selecionado else "Escolher", size=12),
+                                style=ft.ButtonStyle(
+                                    padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                                ),
+                                on_click=lambda e, n=nome_servico, p=preco: selecionar_servico(n, p),
                             ),
                         ],
                     ),
@@ -583,9 +749,9 @@ def main(page: ft.Page):
             ),
             botoes_categoria,
             txt_categoria_actual,
-            ft.Text("Tipos de corte", size=16, weight=ft.FontWeight.BOLD),
+            ft.Text(f"Cortes — {estado['categoria']}", size=16, weight=ft.FontWeight.BOLD),
             coluna_servicos,
-            ft.Text("Horários (09:00 às 22:00 • 45 min)", size=16, weight=ft.FontWeight.BOLD),
+            ft.Text("Horários (09:00 às 22:00 • 30 min)", size=16, weight=ft.FontWeight.BOLD),
             grade_horas_ui,
             txt_resumo,
             ft.Button(content=ft.Text("Confirmar marcação"), on_click=confirmar_marcacao),
@@ -594,17 +760,78 @@ def main(page: ft.Page):
         ]
 
     def validar_pin(e):
-        if (txt_pin.value or "").strip() == PIN_GESTOR:
-            estado["gestor_autenticado"] = True
-            txt_pin.value = ""
-            txt_pin_erro.value = ""
-            renderizar_dashboard()
+        ok, precisa_trocar, msg_erro = db.autenticar_gestor(
+            (txt_gestor_id.value or "").strip(),
+            (txt_pin.value or "").strip(),
+        )
+        txt_pin.value = ""
+        if not ok:
+            estado["gestor_autenticado"] = False
+            txt_pin_erro.value = msg_erro
+            page.update()
+            return
+
+        txt_gestor_id.value = ""
+        txt_pin_erro.value = ""
+        estado["precisa_alterar_pin"] = precisa_trocar
+        if precisa_trocar:
+            estado["gestor_autenticado"] = False
+            txt_alterar_pin_msg.value = ""
+            renderizar_troca_pin_obrigatoria()
         else:
-            txt_pin_erro.value = "PIN incorreto. Tente novamente."
+            estado["gestor_autenticado"] = True
+            renderizar_dashboard()
         page.update()
+
+    def salvar_novo_pin(e):
+        novo = (txt_novo_pin.value or "").strip()
+        conf = (txt_confirmar_pin.value or "").strip()
+        if novo != conf:
+            txt_alterar_pin_msg.value = "As senhas não coincidem."
+            txt_alterar_pin_msg.color = "#EF5350"
+            page.update()
+            return
+
+        ok, msg = db.alterar_pin_gestor(novo)
+        txt_alterar_pin_msg.value = msg
+        txt_alterar_pin_msg.color = "#66BB6A" if ok else "#EF5350"
+        if ok:
+            txt_novo_pin.value = ""
+            txt_confirmar_pin.value = ""
+            estado["precisa_alterar_pin"] = False
+            estado["gestor_autenticado"] = True
+            renderizar_dashboard()
+        page.update()
+
+    def renderizar_troca_pin_obrigatoria():
+        corpo_app.controls = [
+            ft.Text(NOME_BARBEARIA, size=22, weight=ft.FontWeight.BOLD),
+            ft.Container(
+                padding=16,
+                border_radius=12,
+                bgcolor="#1E1E1E",
+                content=ft.Column(
+                    spacing=10,
+                    controls=[
+                        ft.Text("Primeiro acesso do Gestor", size=18, weight=ft.FontWeight.BOLD),
+                        ft.Text(
+                            "Por segurança, defina uma nova senha antes de acessar o Dashboard.",
+                            size=13,
+                            color="#B0BEC5",
+                        ),
+                        txt_novo_pin,
+                        txt_confirmar_pin,
+                        ft.Button(content=ft.Text("Guardar nova senha"), on_click=salvar_novo_pin),
+                        txt_alterar_pin_msg,
+                    ],
+                ),
+            ),
+        ]
 
     def bloquear_gestor(e):
         estado["gestor_autenticado"] = False
+        estado["precisa_alterar_pin"] = False
+        txt_gestor_id.value = ""
         txt_pin.value = ""
         renderizar_bloqueio_gestor()
         page.update()
@@ -630,10 +857,11 @@ def main(page: ft.Page):
                     controls=[
                         ft.Text("Área restrita do Gestor", size=18, weight=ft.FontWeight.BOLD),
                         ft.Text(
-                            "Clientes não têm acesso ao Dashboard. Digite o PIN para consultar marcações e evolução.",
+                            "Clientes não têm acesso ao Dashboard. Informe o ID e a senha para entrar.",
                             size=13,
                             color="#B0BEC5",
                         ),
+                        txt_gestor_id,
                         txt_pin,
                         ft.Button(content=ft.Text("Entrar no Dashboard"), on_click=validar_pin),
                         txt_pin_erro,
@@ -664,6 +892,9 @@ def main(page: ft.Page):
         page.update()
 
     def renderizar_dashboard():
+        if estado["precisa_alterar_pin"]:
+            renderizar_troca_pin_obrigatoria()
+            return
         if not estado["gestor_autenticado"]:
             renderizar_bloqueio_gestor()
             return
@@ -785,6 +1016,22 @@ def main(page: ft.Page):
             ),
         )
 
+        painel_seguranca = ft.Container(
+            padding=12,
+            border_radius=10,
+            bgcolor="#1E1E1E",
+            content=ft.Column(
+                spacing=8,
+                controls=[
+                    ft.Text("Alterar senha do Gestor", size=13, weight=ft.FontWeight.BOLD),
+                    txt_novo_pin,
+                    txt_confirmar_pin,
+                    ft.Button(content=ft.Text("Atualizar senha"), on_click=salvar_novo_pin),
+                    txt_alterar_pin_msg,
+                ],
+            ),
+        )
+
         corpo_app.controls = [
             ft.Row(
                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
@@ -801,6 +1048,7 @@ def main(page: ft.Page):
             ft.Text("Marcações", size=15, weight=ft.FontWeight.BOLD),
             filtros,
             lista_marcacoes_ui,
+            painel_seguranca,
         ]
 
     def ao_trocar_aba(e):
