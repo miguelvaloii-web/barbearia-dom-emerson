@@ -312,7 +312,7 @@ SERVICOS_POR_CATEGORIA: dict[str, list[dict]] = {
         {"nome": "Cortar e pintar cabelo grande", "preco": 180},
         {"nome": "Pintar a loiro", "preco": 200},
     ],
-    "Criança": [
+    "Crianca": [
         {"nome": "Careca", "preco": 30},
         {"nome": "Escovinha e juba", "preco": 40},
         {"nome": "Pank", "preco": 50},
